@@ -1,0 +1,129 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - index.html
+      - icon-512.png
+      - .github/workflows/build-apk.yml
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Create the Capacitor project
+        run: |
+          APP="$RUNNER_TEMP/app"
+          mkdir -p "$APP/www"
+          cp index.html "$APP/www/"
+          cp icon-512.png "$RUNNER_TEMP/icon.png"
+          cd "$APP"
+          npm init -y
+          npm install @capacitor/core@8 @capacitor/cli@8 @capacitor/android@8
+          npx cap init "حاسبة القطرات" com.nurseseif.drip --web-dir www
+          npx cap add android
+
+      - name: Customize the Android app
+        run: |
+          APP="$RUNNER_TEMP/app"
+          MAIN="$APP/android/app/src/main"
+
+          # Allow vibration
+          sed -i 's#</manifest>#    <uses-permission android:name="android.permission.VIBRATE" />\n</manifest>#' "$MAIN/AndroidManifest.xml"
+
+          # Keep the screen on while the app is open
+          cat > "$MAIN/java/com/nurseseif/drip/MainActivity.java" <<'JAVA'
+          package com.nurseseif.drip;
+
+          import android.os.Bundle;
+          import android.view.WindowManager;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+              @Override
+              public void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+              }
+          }
+          JAVA
+
+          # App icon and launch screen
+          python3 -m pip install --quiet --break-system-packages pillow
+          python3 - <<'PY'
+          import os
+          from PIL import Image, ImageDraw
+          tmp = os.environ['RUNNER_TEMP']
+          res = os.path.join(tmp, 'app/android/app/src/main/res')
+          src = Image.open(os.path.join(tmp, 'icon.png')).convert('RGBA')
+          legacy = {'mdpi': 48, 'hdpi': 72, 'xhdpi': 96, 'xxhdpi': 144, 'xxxhdpi': 192}
+          adaptive = {'mdpi': 108, 'hdpi': 162, 'xhdpi': 216, 'xxhdpi': 324, 'xxxhdpi': 432}
+          for d, s in legacy.items():
+              folder = os.path.join(res, 'mipmap-' + d)
+              im = src.resize((s, s), Image.LANCZOS)
+              im.save(os.path.join(folder, 'ic_launcher.png'))
+              mask = Image.new('L', (s * 4, s * 4), 0)
+              ImageDraw.Draw(mask).ellipse((0, 0, s * 4 - 1, s * 4 - 1), fill=255)
+              mask = mask.resize((s, s), Image.LANCZOS)
+              rnd = im.copy()
+              rnd.putalpha(mask)
+              rnd.save(os.path.join(folder, 'ic_launcher_round.png'))
+              a = adaptive[d]
+              src.resize((a, a), Image.LANCZOS).save(os.path.join(folder, 'ic_launcher_foreground.png'))
+          with open(os.path.join(res, 'values', 'ic_launcher_background.xml'), 'w') as f:
+              f.write('<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">#0A7C8C</color>\n</resources>\n')
+          def bez(p0, p1, p2, p3, n=40):
+              pts = []
+              for i in range(n + 1):
+                  t = i / n
+                  u = 1 - t
+                  pts.append((u**3*p0[0] + 3*u*u*t*p1[0] + 3*u*t*t*p2[0] + t**3*p3[0],
+                              u**3*p0[1] + 3*u*u*t*p1[1] + 3*u*t*t*p2[1] + t**3*p3[1]))
+              return pts
+          import math
+          pts = bez((256, 118), (256, 118), (168, 214), (168, 282))
+          pts += [(256 + 88 * math.cos(math.pi - a * math.pi / 40), 282 + 88 * math.sin(a * math.pi / 40)) for a in range(1, 40)]
+          pts += bez((344, 282), (344, 214), (256, 118), (256, 118))
+          S = 4
+          mark = Image.new('RGBA', (512 * S, 512 * S), (0, 0, 0, 0))
+          md = ImageDraw.Draw(mark)
+          md.polygon([(x * S, y * S) for x, y in pts], fill=(255, 255, 255, 255))
+          md.ellipse(((256 - 74) * S, (396 - 13) * S, (256 + 74) * S, (396 + 13) * S), outline=(255, 255, 255, 190), width=9 * S)
+          mark = mark.crop((100 * S, 100 * S, 412 * S, 430 * S))
+          for root, _, files in os.walk(res):
+              if 'splash.png' in files:
+                  p = os.path.join(root, 'splash.png')
+                  w, h = Image.open(p).size
+                  bg = Image.new('RGBA', (w, h), (10, 124, 140, 255))
+                  mh = int(min(w, h) * 0.34)
+                  mw = int(mh * mark.size[0] / mark.size[1])
+                  m = mark.resize((mw, mh), Image.LANCZOS)
+                  bg.paste(m, ((w - mw) // 2, (h - mh) // 2), m)
+                  bg.convert('RGB').save(p)
+          PY
+
+      - name: Build the APK
+        run: |
+          cd "$RUNNER_TEMP/app/android"
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: drip-apk
+          path: ${{ runner.temp }}/app/android/app/build/outputs/apk/debug/app-debug.apk
